@@ -1,0 +1,194 @@
+"use client";
+
+import { use, useCallback, useEffect, useRef, useState } from "react";
+
+import { globalEvents } from "@/foundation/events";
+import { report } from "@/foundation/utils";
+
+import { DOCK_EVENTS } from "../constants";
+import { DockContext } from "../context";
+import type {
+  DockGuard,
+  DockGuardRegistry,
+  DockRoutePolicy,
+  GuardCheckResult,
+  UseDockGuardOptions,
+} from "../types";
+
+const EVALUATION_REPORT_LABEL = "Dock guard evaluation";
+const DEFAULT_LEAVE_MESSAGE = "Are you sure you want to leave this page?";
+const DEFAULT_UNSAVED_MESSAGE =
+  "You have unsaved changes. Are you sure you want to leave?";
+
+type GuardWhen = UseDockGuardOptions["when"];
+
+function resolveGuardWhen(when: GuardWhen, to?: string, from?: string) {
+  return typeof when === "function" ? when(to, from) : Boolean(when);
+}
+
+function isBlockedNow(when: GuardWhen): boolean {
+  const answer = resolveGuardWhen(when);
+  if (!(answer instanceof Promise)) return Boolean(answer);
+  answer.catch((error: unknown) => report(EVALUATION_REPORT_LABEL, error));
+  return false;
+}
+
+async function evaluateGuard(
+  guard: DockGuard,
+  to: string,
+  from: string,
+): Promise<{ reason: GuardCheckResult["reason"]; shouldBlock: boolean }> {
+  try {
+    const shouldBlock = Boolean(
+      await Promise.resolve(
+        typeof guard.when === "function" ? guard.when(to, from) : guard.when,
+      ),
+    );
+    return { reason: "blocked", shouldBlock };
+  } catch (error) {
+    report(EVALUATION_REPORT_LABEL, error);
+    return { reason: "error", shouldBlock: true };
+  }
+}
+
+export function createDockGuardRegistry(): DockGuardRegistry {
+  const guards = new Map<number, DockGuard>();
+  let nextId = 0;
+
+  return {
+    async check(to, from) {
+      for (const [id, guard] of guards) {
+        const { reason, shouldBlock } = await evaluateGuard(guard, to, from);
+
+        if (shouldBlock) {
+          const message = guard.message || DEFAULT_LEAVE_MESSAGE;
+          try {
+            guard.onBlock?.({ to, from, guardId: id, message });
+          } catch (error) {
+            report("Dock guard block handler", error);
+          }
+          return { message, blocked: true, guardId: id, reason };
+        }
+      }
+      return { blocked: false };
+    },
+    clear() {
+      guards.clear();
+      nextId = 0;
+    },
+    count: () => guards.size,
+    register(guard) {
+      const id = ++nextId;
+      guards.set(id, guard);
+      return () => {
+        guards.delete(id);
+      };
+    },
+  };
+}
+
+export function useDockGuard(options: UseDockGuardOptions = {}) {
+  const { message = DEFAULT_UNSAVED_MESSAGE, when = false, onBlock } = options;
+
+  const whenRef = useRef(when);
+  const [isActive, setIsActive] = useState(Boolean(when));
+  const [previousWhen, setPreviousWhen] = useState(() => when);
+  if (previousWhen !== when) {
+    setPreviousWhen(() => when);
+    setIsActive(Boolean(when));
+  }
+
+  useEffect(() => {
+    whenRef.current = when;
+    if (!when) globalEvents.emit(DOCK_EVENTS.GUARD, { clear: true });
+  }, [when]);
+
+  const guards = use(DockContext)?.guards ?? null;
+
+  useEffect(() => {
+    if (!guards) return;
+    const unregister = guards.register({
+      when: (to, from) => resolveGuardWhen(whenRef.current, to, from),
+      message,
+      onBlock,
+    });
+    return () => {
+      unregister();
+      globalEvents.emit(DOCK_EVENTS.GUARD, { clear: true });
+    };
+  }, [guards, message, onBlock]);
+
+  useEffect(() => {
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      let isBlocked = true;
+      try {
+        isBlocked = isBlockedNow(whenRef.current);
+      } catch (error) {
+        report(EVALUATION_REPORT_LABEL, error);
+      }
+      if (isBlocked) {
+        event.preventDefault();
+        event.returnValue = message;
+        return message;
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [message]);
+
+  const setGuard = useCallback(
+    (
+      active:
+        boolean | ((to?: string, from?: string) => boolean | Promise<boolean>),
+    ) => {
+      whenRef.current = active;
+      setIsActive(Boolean(active));
+      if (!active) globalEvents.emit(DOCK_EVENTS.GUARD, { clear: true });
+    },
+    [],
+  );
+
+  const clearGuard = useCallback(() => {
+    whenRef.current = false;
+    setIsActive(false);
+    globalEvents.emit(DOCK_EVENTS.GUARD, { clear: true });
+  }, []);
+
+  return { isActive, clearGuard, setGuard };
+}
+
+export function openDockGuardConfirmation({
+  commit,
+  from,
+  href,
+  message,
+  routePolicy,
+}: {
+  commit: (options: {
+    from: string;
+    href: string;
+    routePolicy: DockRoutePolicy;
+    source: string;
+  }) => unknown;
+  from: string;
+  href: string;
+  message?: string;
+  routePolicy: DockRoutePolicy;
+}) {
+  globalEvents.emit(DOCK_EVENTS.GUARD, {
+    to: href,
+    from,
+    title: "Navigation Blocked",
+    message: message || DEFAULT_UNSAVED_MESSAGE,
+    icon: "danger",
+    cancelText: "Stay",
+    confirmText: "Leave",
+    onCancel: () => {
+      globalEvents.emit(DOCK_EVENTS.GUARD, { clear: true });
+    },
+    onConfirm: () => {
+      globalEvents.emit(DOCK_EVENTS.GUARD, { clear: true });
+      commit({ from, href, routePolicy, source: "guard-confirmation" });
+    },
+  });
+}

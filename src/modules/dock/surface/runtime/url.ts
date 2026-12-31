@@ -1,0 +1,85 @@
+import { report } from "@/foundation/utils";
+
+import type {
+  DockSurfaceHistoryState,
+  SurfaceStackEntry,
+  SurfaceUrlState,
+} from "../../types";
+
+type SurfaceUrlSource = Pick<SurfaceStackEntry, "syncWithUrl" | "urlKey">;
+
+export const SURFACE_URL_PARAM = "surface";
+const DEFAULT_SURFACE_URL_VALUE = "open";
+
+export const IS_BROWSER = typeof window !== "undefined";
+
+export function getSurfaceUrlValue(
+  surfaceEntry: SurfaceUrlSource | null | undefined,
+): string {
+  return typeof surfaceEntry?.syncWithUrl === "string"
+    ? surfaceEntry.syncWithUrl
+    : surfaceEntry?.urlKey || DEFAULT_SURFACE_URL_VALUE;
+}
+
+function createSurfaceHistoryState(
+  surfaceEntry: SurfaceUrlSource,
+): DockSurfaceHistoryState {
+  return { value: getSurfaceUrlValue(surfaceEntry) };
+}
+
+function isUrlSynced(surfaceEntry: SurfaceUrlSource | null | undefined) {
+  return Boolean(surfaceEntry?.syncWithUrl || surfaceEntry?.urlKey);
+}
+
+export function isSurfaceUrlOutOfSync(surfaceEntry: SurfaceUrlSource) {
+  return (
+    new URL(window.location.href).searchParams.get(SURFACE_URL_PARAM) !==
+    getSurfaceUrlValue(surfaceEntry)
+  );
+}
+
+function rewindSurfaceUrl(url: URL, urlState: SurfaceUrlState | null) {
+  if (
+    urlState?.value &&
+    url.searchParams.get(SURFACE_URL_PARAM) !== urlState.value
+  )
+    return;
+  if (urlState?.previousValue)
+    url.searchParams.set(SURFACE_URL_PARAM, urlState.previousValue);
+  else url.searchParams.delete(SURFACE_URL_PARAM);
+
+  const state = {
+    ...(window.history.state as { dockSurface?: { value?: unknown } } | null),
+  };
+  if (state.dockSurface?.value === urlState?.value) delete state.dockSurface;
+  window.history.replaceState(state, "", url.toString());
+}
+
+export function syncSurfaceUrl(
+  surfaceEntry: SurfaceUrlSource,
+  isOpening: boolean,
+  urlState: SurfaceUrlState | null = null,
+) {
+  if (!IS_BROWSER || !isUrlSynced(surfaceEntry)) return;
+  try {
+    const url = new URL(window.location.href);
+    if (isOpening) {
+      const value = getSurfaceUrlValue(surfaceEntry);
+      if (urlState)
+        urlState.previousValue = url.searchParams.get(SURFACE_URL_PARAM);
+      url.searchParams.set(SURFACE_URL_PARAM, value);
+      window.history.pushState(
+        {
+          ...window.history.state,
+          dockSurface: createSurfaceHistoryState(surfaceEntry),
+        },
+        "",
+        url.toString(),
+      );
+      return;
+    }
+    rewindSurfaceUrl(url, urlState);
+  } catch (error) {
+    report("Dock surface URL sync", error, "warn");
+  }
+}

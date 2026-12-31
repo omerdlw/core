@@ -1,0 +1,149 @@
+import type { ErrorInfo } from "react";
+
+import { isBrowser } from "@/foundation/utils";
+
+import { DEFAULT_DEDUPE_WINDOW, ERROR_LISTENER_CONFIG } from "./constants";
+import type {
+  BrowserEnvironment,
+  ErrorContextData,
+  ErrorReport,
+} from "./types";
+
+const HAS_NAVIGATOR = typeof navigator !== "undefined";
+
+const FINGERPRINT_MESSAGE_LENGTH = 100;
+const FINGERPRINT_SEPARATOR = "::";
+const DEFAULT_ERROR_NAME = "UnknownError";
+const DEFAULT_BOUNDARY_NAME = "ErrorBoundary";
+const DEFAULT_VARIANT = "default";
+
+interface ErrorContextInput {
+  errorInfo?: ErrorInfo | null;
+  name?: string;
+  title?: string;
+  variant?: string;
+}
+
+interface ReportOptions {
+  context?: Record<string, unknown>;
+  tags?: Record<string, string>;
+}
+
+export const getRuntimePath = (): string | null =>
+  isBrowser ? window.location.pathname : null;
+
+export const getUserAgent = (): string | null =>
+  HAS_NAVIGATOR ? navigator.userAgent : null;
+
+export function createErrorContext({
+  errorInfo,
+  name,
+  title,
+  variant,
+}: ErrorContextInput): ErrorContextData {
+  return {
+    componentStack: errorInfo?.componentStack || null,
+    route: getRuntimePath(),
+    userAgent: getUserAgent(),
+    timestamp: new Date().toISOString(),
+    name: name || title || DEFAULT_BOUNDARY_NAME,
+    variant: variant || DEFAULT_VARIANT,
+    source: DEFAULT_BOUNDARY_NAME,
+  };
+}
+
+export function normalizeSampleRate(value: unknown): number {
+  const sampleRate = Number(value);
+  return Number.isFinite(sampleRate) ? Math.min(1, Math.max(0, sampleRate)) : 1;
+}
+
+export function normalizeDedupeWindow(value: unknown): number {
+  const dedupeWindow = Number(value);
+  return Number.isFinite(dedupeWindow)
+    ? Math.max(0, dedupeWindow)
+    : DEFAULT_DEDUPE_WINDOW;
+}
+
+export function getBrowserEnvironment(
+  route?: string | null,
+): BrowserEnvironment {
+  return {
+    route: route || getRuntimePath(),
+    userAgent: getUserAgent(),
+    platform: HAS_NAVIGATOR ? navigator.platform : null,
+    language: HAS_NAVIGATOR ? navigator.language : null,
+    online: HAS_NAVIGATOR ? navigator.onLine : true,
+    url: isBrowser ? window.location.href : null,
+  };
+}
+
+export function fingerprint(
+  error: unknown,
+  context: Partial<ErrorContextData> = {},
+): string {
+  const stackTop =
+    typeof context.componentStack === "string"
+      ? context.componentStack.split("\n").find(Boolean) || ""
+      : "";
+
+  const errObj = error as { message?: string; name?: string } | null;
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string -- error is unknown; a thrown plain object becomes "[object Object]"
+  const errorMessage = (errObj?.message || String(error || "")).slice(
+    0,
+    FINGERPRINT_MESSAGE_LENGTH,
+  );
+  const errorName = errObj?.name || DEFAULT_ERROR_NAME;
+  const route = context.route || "";
+
+  return [stackTop, errorMessage, errorName, route]
+    .filter(Boolean)
+    .join(FINGERPRINT_SEPARATOR);
+}
+
+export function createReport(
+  error: unknown,
+  { context = {}, tags = {} }: ReportOptions = {},
+): ErrorReport {
+  const errObj = error as {
+    message?: string;
+    name?: string;
+    stack?: string;
+  } | null;
+  return {
+    error: {
+      message: errObj?.message || String(error),
+      stack: errObj?.stack || null,
+      name: errObj?.name || DEFAULT_ERROR_NAME,
+    },
+    fingerprint: fingerprint(error, context),
+    timestamp: new Date().toISOString(),
+    environment: getBrowserEnvironment(context.route as string | undefined),
+    componentStack: (context.componentStack as string) || null,
+    context,
+    tags,
+  };
+}
+
+export function getErrorMessage(error: unknown): string {
+  if (!error) return "";
+  if (typeof error === "string") return error.trim();
+  if (error instanceof Error) return error.message.trim();
+
+  const errObj = error as { message?: string; toString?: () => string };
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string -- error is unknown; the last fallback may yield "[object Object]"
+  return String(errObj?.message || errObj?.toString?.() || error).trim();
+}
+
+export function isRecoveredError(error: unknown): boolean {
+  const message = getErrorMessage(error);
+  return ERROR_LISTENER_CONFIG.recovered.some((pattern) =>
+    pattern.test(message),
+  );
+}
+
+export function shouldIgnoreError(error: unknown): boolean {
+  if (!error) return true;
+
+  const message = getErrorMessage(error);
+  return ERROR_LISTENER_CONFIG.ignored.some((pattern) => pattern.test(message));
+}

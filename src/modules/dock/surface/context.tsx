@@ -1,0 +1,259 @@
+"use client";
+
+import {
+  createContext,
+  type ReactNode,
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+
+import { getOrCreateGlobalContext } from "@/core/kernel";
+import { createStore } from "@/foundation/utils";
+import { getOrInsert } from "@/foundation/utils/collections";
+
+import type {
+  DockSlotContent,
+  NormalizedSurfaceExtension,
+  SurfaceId,
+} from "../types";
+import { normalizeSurfaceExtension } from "./utils";
+
+export type SurfaceKey = SurfaceId | string | null | undefined;
+
+export const ACTIVE_SURFACE_KEY = "active";
+const GLOBAL_SURFACE_KEY = "global";
+
+function toSurfaceKey(surfaceId: SurfaceKey): string {
+  return surfaceId != null ? String(surfaceId) : ACTIVE_SURFACE_KEY;
+}
+
+function isSameExtension(
+  prev: NormalizedSurfaceExtension,
+  next: NormalizedSurfaceExtension,
+) {
+  return (
+    prev.content === next.content &&
+    prev.align === next.align &&
+    prev.order === next.order &&
+    prev.className === next.className &&
+    prev.unstyled === next.unstyled &&
+    prev.component === next.component &&
+    prev.props === next.props
+  );
+}
+
+export const SurfaceExtensionsContext = getOrCreateGlobalContext<{
+  extensions: SurfaceExtensionsStore;
+  headerActions: SurfaceHeaderActionStore;
+  residents: SurfaceHeaderActionStore;
+} | null>("SurfaceExtensionsContext", null);
+
+export const SurfaceItemContext = getOrCreateGlobalContext<{
+  id: SurfaceKey;
+  width: number | string | null;
+}>("SurfaceItemContext", {
+  id: null,
+  width: null,
+});
+
+export function useSurfaceDimensions() {
+  const { width } = use(SurfaceItemContext);
+  return useMemo(() => ({ width }), [width]);
+}
+
+export function useSurfaceId() {
+  return use(SurfaceItemContext).id;
+}
+
+export function useSurfaceHeader() {
+  const store = use(SurfaceExtensionsContext)?.headerActions ?? null;
+  const surfaceId = useSurfaceId();
+  return useCallback(
+    (
+      patch:
+        | { headerAction?: DockSlotContent }
+        | ((current: object) => { headerAction?: DockSlotContent }),
+    ) => {
+      if (!store) return;
+      const data = typeof patch === "function" ? patch({}) : patch;
+      if (data?.headerAction !== undefined)
+        store.setAction(surfaceId, data.headerAction);
+    },
+    [store, surfaceId],
+  );
+}
+
+export function useSurfaceAction(action: DockSlotContent | undefined) {
+  const store = use(SurfaceExtensionsContext)?.headerActions ?? null;
+  const surfaceId = useSurfaceId();
+  useEffect(() => {
+    if (!store || action === undefined) return;
+    store.setAction(surfaceId, action);
+    return () => store.removeAction(surfaceId);
+  }, [store, surfaceId, action]);
+}
+
+class SurfaceHeaderActionStore {
+  private store = createStore<{
+    actionsBySurface: Record<string, DockSlotContent>;
+    version: number;
+  }>({
+    actionsBySurface: {},
+    version: 0,
+  });
+
+  get version() {
+    return this.store.getSnapshot().version;
+  }
+
+  subscribe = (listener: () => void) => this.store.subscribe(listener);
+
+  getAction = (surfaceId: SurfaceKey) => {
+    const sId = toSurfaceKey(surfaceId);
+    const { actionsBySurface } = this.store.getSnapshot();
+    return (
+      actionsBySurface[sId] ??
+      actionsBySurface[ACTIVE_SURFACE_KEY] ??
+      actionsBySurface[GLOBAL_SURFACE_KEY] ??
+      null
+    );
+  };
+
+  setAction = (surfaceId: SurfaceKey, action: DockSlotContent) => {
+    const sId = toSurfaceKey(surfaceId);
+    const current = this.store.getSnapshot();
+    if (current.actionsBySurface[sId] === action) return;
+    this.store.setState({
+      actionsBySurface: {
+        ...current.actionsBySurface,
+        [sId]: action,
+      },
+      version: current.version + 1,
+    });
+  };
+
+  removeAction = (surfaceId: SurfaceKey) => {
+    const sId = toSurfaceKey(surfaceId);
+    const current = this.store.getSnapshot();
+    if (!(sId in current.actionsBySurface)) return;
+    const { [sId]: _, ...nextActions } = current.actionsBySurface;
+    this.store.setState({
+      actionsBySurface: nextActions,
+      version: current.version + 1,
+    });
+  };
+
+  clearSurface = (surfaceId: SurfaceKey) => this.removeAction(surfaceId);
+}
+
+class SurfaceExtensionsStore {
+  private extensionsBySurface = new Map<
+    string,
+    Map<string, NormalizedSurfaceExtension>
+  >();
+  private cachedListBySurface = new Map<string, NormalizedSurfaceExtension[]>();
+  private store = createStore<{ version: number }>({ version: 0 });
+
+  get version() {
+    return this.store.getSnapshot().version;
+  }
+
+  subscribe = (listener: () => void) => this.store.subscribe(listener);
+
+  private notify = () => {
+    this.cachedListBySurface.clear();
+    this.store.setState((prev) => ({ version: prev.version + 1 }));
+  };
+
+  getExtensionsForSurface = (
+    surfaceId: SurfaceKey,
+  ): NormalizedSurfaceExtension[] => {
+    const sId = toSurfaceKey(surfaceId);
+    if (this.cachedListBySurface.has(sId))
+      return this.cachedListBySurface.get(sId)!;
+
+    const globalExts = this.extensionsBySurface.get(GLOBAL_SURFACE_KEY);
+    const activeExts = this.extensionsBySurface.get(ACTIVE_SURFACE_KEY);
+    const surfaceExts =
+      sId !== GLOBAL_SURFACE_KEY && sId !== ACTIVE_SURFACE_KEY
+        ? this.extensionsBySurface.get(sId)
+        : undefined;
+
+    if (!globalExts && !activeExts && !surfaceExts) {
+      const empty: NormalizedSurfaceExtension[] = [];
+      this.cachedListBySurface.set(sId, empty);
+      return empty;
+    }
+
+    const merged = new Map([
+      ...(globalExts || []),
+      ...(activeExts || []),
+      ...(surfaceExts || []),
+    ]);
+    const result = Array.from(merged.values()).sort(
+      (a, b) => a.order - b.order,
+    );
+    this.cachedListBySurface.set(sId, result);
+    return result;
+  };
+
+  setExtension = (surfaceId: SurfaceKey, extension: unknown) => {
+    if (!extension) return;
+    const normalized = normalizeSurfaceExtension(extension);
+    if (!normalized) return;
+
+    const sId = toSurfaceKey(surfaceId);
+    const surfaceMap = getOrInsert(
+      this.extensionsBySurface,
+      sId,
+      () => new Map(),
+    );
+
+    const prev = surfaceMap.get(normalized.id);
+    if (prev && isSameExtension(prev, normalized)) return;
+
+    surfaceMap.set(normalized.id, normalized);
+    this.notify();
+  };
+
+  removeExtension = (surfaceId: SurfaceKey, extensionId: string) => {
+    if (!extensionId) return;
+    const sId = toSurfaceKey(surfaceId);
+    const surfaceMap = this.extensionsBySurface.get(sId);
+    if (!surfaceMap?.delete(extensionId)) return;
+    if (surfaceMap.size === 0) this.extensionsBySurface.delete(sId);
+    this.notify();
+  };
+
+  clearSurface = (surfaceId: SurfaceKey) => {
+    const sId = toSurfaceKey(surfaceId);
+    this.extensionsBySurface.delete(sId);
+    this.extensionsBySurface.delete(ACTIVE_SURFACE_KEY);
+    this.notify();
+  };
+}
+
+export const DockSurfaceHeaderRadiusContext = createContext<string | null>(
+  null,
+);
+
+export function SurfaceExtensionsProvider({
+  children,
+}: {
+  children: ReactNode;
+}) {
+  const [value] = useState(() => ({
+    extensions: new SurfaceExtensionsStore(),
+    headerActions: new SurfaceHeaderActionStore(),
+    residents: new SurfaceHeaderActionStore(),
+  }));
+
+  return (
+    <SurfaceExtensionsContext value={value}>
+      {children}
+    </SurfaceExtensionsContext>
+  );
+}

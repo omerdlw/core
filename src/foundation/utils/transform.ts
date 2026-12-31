@@ -1,0 +1,53 @@
+const MS_PER_SECOND = 1000;
+const SCALE_PRECISION = 1000;
+
+function numberOf(value: unknown, fallback: number): number {
+  const source =
+    value &&
+    typeof value === "object" &&
+    "get" in value &&
+    typeof value.get === "function"
+      ? (value.get as () => unknown)()
+      : value;
+  const number = Number.parseFloat(String(source));
+  return Number.isFinite(number) ? number : fallback;
+}
+
+export function gpuTransform(
+  y: unknown = 0,
+  scale: unknown = 1,
+  x: unknown = 0,
+): string {
+  const translateY = Math.round(numberOf(y, 0));
+  const translateX = Math.round(numberOf(x, 0));
+  const scaleValue =
+    Math.round(numberOf(scale, 1) * SCALE_PRECISION) / SCALE_PRECISION;
+  return `translate3d(${translateX}px, ${translateY}px, 0) scale(${scaleValue})`;
+}
+
+export function cssEasing(ease: unknown): string {
+  if (Array.isArray(ease)) return `cubic-bezier(${ease.join(", ")})`;
+  if (typeof ease === "string" && ease.trim()) return ease;
+  return "ease";
+}
+
+export function cssTransition(
+  property: string,
+  transition: {
+    bounce?: number;
+    delay?: unknown;
+    duration?: number;
+    ease?: unknown;
+    stiffness?: number;
+  },
+): string {
+  // A spring has no CSS equivalent here: the property follows at once.
+  const isSpring = "bounce" in transition || "stiffness" in transition;
+  const seconds = isSpring ? 0 : (transition.duration ?? 0);
+  const duration = `${Math.round(seconds * MS_PER_SECOND)}ms`;
+  const delay =
+    typeof transition.delay === "number" && transition.delay
+      ? ` ${Math.round(transition.delay * MS_PER_SECOND)}ms`
+      : "";
+  return `${property} ${duration} ${cssEasing(transition.ease)}${delay}`;
+}

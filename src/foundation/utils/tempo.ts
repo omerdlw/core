@@ -1,0 +1,138 @@
+import { isPlainObject } from "./object";
+
+export type MotionEase = readonly [number, number, number, number];
+
+export type ReducedMotionPolicy = "user" | "always" | "never";
+
+export interface MotionSpring {
+  readonly type?: "spring";
+  readonly stiffness?: number;
+  readonly damping?: number;
+  readonly bounce?: number;
+  readonly duration?: number;
+}
+
+export interface MotionTokensInput {
+  readonly tempo?: number;
+  readonly reducedMotion?: ReducedMotionPolicy;
+  readonly durations?: Readonly<Record<string, number>>;
+  readonly easings?: Readonly<Record<string, MotionEase>>;
+  readonly springs?: Readonly<Record<string, MotionSpring>>;
+  readonly still?: Readonly<Record<string, unknown>>;
+}
+
+export type MotionTokens<T extends MotionTokensInput = MotionTokensInput> =
+  Readonly<
+    Omit<T, "tempo" | "reducedMotion"> & {
+      tempo: number;
+      reducedMotion: ReducedMotionPolicy;
+    }
+  >;
+
+export const NEUTRAL_TEMPO = 1;
+
+const TIME_KEYS = ["duration", "delay"] as const;
+
+const INSTANT = Object.freeze({ duration: 0 });
+
+export function defineMotion<T extends MotionTokensInput>(
+  tokens: T,
+): MotionTokens<T> {
+  const tempo = tokens.tempo ?? NEUTRAL_TEMPO;
+  if (!Number.isFinite(tempo) || tempo <= 0) {
+    throw new Error(`Motion tempo must be a positive number, got ${tempo}.`);
+  }
+  return Object.freeze({
+    ...tokens,
+    tempo,
+    reducedMotion: tokens.reducedMotion ?? "user",
+  });
+}
+
+export interface MotionClock {
+  readonly tempo: number;
+  readonly reduced: boolean;
+  readonly still?: Readonly<Record<string, unknown>>;
+}
+
+const stillOf = (clock: MotionClock): Record<string, unknown> =>
+  clock.still ?? INSTANT;
+
+type Plain = Record<string, unknown>;
+
+function isSpring(value: Plain): boolean {
+  return (
+    value.type === "spring" ||
+    typeof value.stiffness === "number" ||
+    typeof value.damping === "number"
+  );
+}
+
+function isTransition(value: Plain): boolean {
+  return (
+    isSpring(value) || TIME_KEYS.some((key) => typeof value[key] === "number")
+  );
+}
+
+function retimeTransition(value: Plain, clock: MotionClock): Plain {
+  if (clock.reduced) return { ...stillOf(clock) };
+  const { tempo } = clock;
+  const next: Plain = {};
+  for (const [key, entry] of Object.entries(value)) {
+    next[key] = isPlainObject(entry) ? retimeNode(entry, clock) : entry;
+  }
+  for (const key of TIME_KEYS) {
+    if (typeof value[key] === "number") next[key] = value[key] * tempo;
+  }
+  if (typeof value.stiffness === "number") {
+    next.stiffness = value.stiffness / (tempo * tempo);
+  }
+  if (typeof value.damping === "number") next.damping = value.damping / tempo;
+  return next;
+}
+
+function retimeNode(value: unknown, clock: MotionClock): unknown {
+  if (typeof value === "function") {
+    const fn = value as (...args: unknown[]) => unknown;
+    return (...args: unknown[]) => retimeNode(fn(...args), clock);
+  }
+  if (!isPlainObject(value)) return value;
+  if (isTransition(value)) return retimeTransition(value, clock);
+  const next: Plain = {};
+  for (const [key, entry] of Object.entries(value)) {
+    next[key] = retimeNode(entry, clock);
+  }
+  return next;
+}
+
+export function retime<T>(value: T, clock: MotionClock): T {
+  if (clock.tempo === NEUTRAL_TEMPO && !clock.reduced) return value;
+  return retimeNode(value, clock) as T;
+}
+
+function retimeSeconds(value: unknown, clock: MotionClock): unknown {
+  if (typeof value === "number") {
+    return clock.reduced
+      ? Math.min(value, Number(stillOf(clock).duration) || 0)
+      : value * clock.tempo;
+  }
+  if (!isPlainObject(value)) return value;
+  const next: Plain = {};
+  for (const [key, entry] of Object.entries(value)) {
+    next[key] = retimeSeconds(entry, clock);
+  }
+  return next;
+}
+
+export function retimeModuleMotion<M>(motion: M, clock: MotionClock): M {
+  if (clock.tempo === NEUTRAL_TEMPO && !clock.reduced) return motion;
+  if (!isPlainObject(motion)) return retime(motion, clock);
+  const next: Plain = {};
+  for (const [key, entry] of Object.entries(motion)) {
+    next[key] =
+      key === "timings"
+        ? retimeSeconds(entry, clock)
+        : retimeNode(entry, clock);
+  }
+  return next as M;
+}

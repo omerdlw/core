@@ -1,0 +1,133 @@
+# Result — `@omerdlw/core/result`
+
+> **Read this first if you need to:** write a Server Action (or any function that crosses the network), handle success/failure without `try/catch`, validate input in one place, or understand how failures reach the user.
+
+## 1. At a glance
+
+|                 |                                                                                                                                                                |
+| :-------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Import**      | `import { ok, err, type Result, createSafeAction } from "@omerdlw/core/result"`                                                                                |
+| **Layer**       | `src/core` foundation. **Server-safe**: no React; imports only `@omerdlw/core/utils` (`UserError`, `toUserMessage`, `report`).                                 |
+| **Enforced by** | [Rule 6](../architecture.md#rule-6-result-pattern-for-operations): Server Actions (`"use server"`) must return `Result<T, E>`. Never throw across the network. |
+| **Tests**       | `tests/foundation/result.test.ts`                                                                                                                              |
+
+## 2. Why
+
+Errors thrown across a server boundary arrive poorly serialized and stripped of details. A returned `Result` arrives intact and forces the caller to handle both branches:
+
+```ts
+type Result<T, E = string> =
+  | { success: true; data: T; code?: string }
+  | { success: false; error: E; code?: string };
+```
+
+`data` exists only on success and `error` only on failure (`never` on the other branch), so TypeScript narrows on `result.success`.
+
+## 3. Quick start
+
+```ts
+"use server";
+import { ok, err, type Result } from "@omerdlw/core/result";
+import { UserError, toUserMessage } from "@omerdlw/core/utils";
+import { createServerSupabaseClient } from "@/infrastructure/supabase/server";
+
+export async function renameProjectAction(
+  id: string,
+  name: string,
+): Promise<Result<{ id: string }>> {
+  if (!name.trim()) return err("Name is required", "VALIDATION");
+  try {
+    const supabase = await createServerSupabaseClient();
+    const { error } = await supabase
+      .from("projects")
+      .update({ name })
+      .eq("id", id);
+    if (error) throw new UserError("Couldn't rename this project"); // shown as written
+    return ok({ id });
+  } catch (e) {
+    return err(toUserMessage(e, { fallback: "Couldn't rename this project" })); // never e.message
+  }
+}
+```
+
+```ts
+// Same guarantees, less boilerplate
+export const renameProject = createSafeAction(
+  async (input: { id: string; name: string }) => updateProject(input), // may throw; may return a Result or a plain value
+  { schema: RenameSchema, errorCode: "RENAME_FAILED" },
+);
+```
+
+```tsx
+// Client: branch explicitly
+const result = await renameProjectAction(id, name);
+if (isErr(result)) return; // result.error is user-safe text
+```
+
+## 4. API
+
+| Export                                                        | Signature                                        | Description                                                                                                                                             |
+| :------------------------------------------------------------ | :----------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Result<T, E = string>`, `SuccessResult<T>`, `ErrorResult<E>` | types                                            | `readonly` fields; both carry an optional `code`.                                                                                                       |
+| `ok(data, code?)`, `ok()`                                     | `→ SuccessResult<T>`                             | `code` is included only when given. `ok()` carries `undefined`.                                                                                         |
+| `err(error, code?)`                                           | `→ ErrorResult<E>`                               |                                                                                                                                                         |
+| `isFailure(value)`                                            | `(unknown) → value is { error, success: false }` | True for any value whose `success` is false: a `Result` failure or an action's `{ success: false, error }`. `useLoad`, `useTask` and `usePages` use it. |
+| `isResult(value)`                                             | `(unknown) → value is Result`                    | True for objects with a boolean `success` **and** a matching `data` (success) / `error` (failure) key.                                                  |
+| `isOk(r)`, `isErr(r)`                                         | type guards                                      |                                                                                                                                                         |
+| `unwrap(r)`                                                   | `→ T`                                            | Returns `data`, or **throws** (the error itself if it is an `Error`, otherwise `new Error(String(error))`). Trusted internal code only.                 |
+| `unwrapOr(r, fallback)`                                       | `→ T`                                            | `data` or the fallback.                                                                                                                                 |
+| `map(r, fn)`, `mapErr(r, fn)`                                 | `→ Result`                                       | Transform one branch; `code` is preserved.                                                                                                              |
+| `match(r, { ok, err })`                                       | `→ R`                                            | Branch handling returning a value.                                                                                                                      |
+| `tryCatch(promiseOrFn, mapError?)`                            | `→ Promise<Result<T, E>>`                        | Awaits a promise (or an async function); thrown/rejected → `err(...)`.                                                                                  |
+| `createSafeAction(handler, options?)`                         | `→ (...args) => Promise<Result<TOutput, E>>`     | See below.                                                                                                                                              |
+
+### 4.1 How thrown errors become messages
+
+`tryCatch` and `createSafeAction` convert a caught error with `mapError(error)` if you pass one, otherwise `toUserMessage(error)`:
+
+- a `UserError`, a string, or a 4xx payload from our own API is used **as written**;
+- anything else maps to a fixed sentence from `USER_MESSAGES` (`generic`, `network`, `timeout`, `unauthorized`, `forbidden`, `notFound`, `rateLimited`, `server`) so database/SDK wording never reaches the UI;
+- unless it is a `UserError`, the original error is **reported** via `report("Result", error)` (see [error.md](./error.md#7-user-facing-messages-and-report)).
+
+### 4.2 `createSafeAction(handler, options)`
+
+| Option              | Meaning                                                                                                                                                                                                                     |
+| :------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`            | Anything with `safeParse(input)` (e.g. Zod). Applied to the **first argument**; on success the parsed value replaces it. Failure → `err(firstIssueMessage \| message \| "Invalid input", errorCode ?? "VALIDATION_ERROR")`. |
+| `validate(...args)` | Extra synchronous check on the (parsed) args. Return an `ErrorResult` to fail with it, `false` → `"Validation failed"`, a non-empty string → that message, anything else passes.                                            |
+| `mapError(error)`   | Maps both validation messages and thrown errors to your error type `E`.                                                                                                                                                     |
+| `errorCode`         | `code` set on failures (validation default: `"VALIDATION_ERROR"`).                                                                                                                                                          |
+
+The handler may return a `Result` (returned as is), or a plain value (wrapped in `ok(value)`), or throw (→ `err`). The wrapper itself never throws.
+
+## 5. Where Results flow
+
+| Consumer | Behaviour                                                                      |
+| :------- | :----------------------------------------------------------------------------- |
+| Dock     | Shows **every** `APP_ERROR` as its error status card (regardless of `notify`). |
+
+So a failed `useServerAction` produces a dock error card.
+
+## 6. Recipes and gotchas
+
+| I want to…                   | Do this                                                                                               |
+| :--------------------------- | :---------------------------------------------------------------------------------------------------- |
+| Return a validation error    | `return err("Name is required", "VALIDATION")`.                                                       |
+| Show server text to the user | Throw `new UserError("…")` (or return `err("…")`) with text you wrote; never forward `error.message`. |
+| Custom error shape           | `Result<T, MyError>` and pass `mapError` to `createSafeAction` / `tryCatch`.                          |
+| Narrow in TypeScript         | `if (r.success) r.data else r.error`, or `isOk` / `isErr`.                                            |
+| Chain transformations        | `map(r, fn)` / `mapErr(r, fn)`.                                                                       |
+
+- A Server Action must return plain serializable data: do not put `Error` instances, class instances or functions in a `Result` that crosses the network.
+- `unwrap` throws: never use it in a `"use server"` function's return path.
+- `createSafeAction`'s `schema` validates only the **first** argument.
+- `isResult` requires the matching data/error key: `{ success: true }` without `data` is **not** a Result (use `ok()`).
+
+## 7. File map
+
+A single file, `src/foundation/result/result.ts`. It depends only on `@/foundation/utils/user-message` and `@/foundation/utils/report`, so it is safe on both server and client (it is a foundation entry and must not import React or `next/*`).
+
+## 8. Dependencies
+
+- **Uses:** `@omerdlw/core/utils` (`UserError`, `toUserMessage`, `report`) only.
+- **Used by:** every `server/actions.ts` in `src/features/**`, `@omerdlw/core/hooks` (`useLoad`, `useTask`, `usePages`), and route-level helpers that return `Result`.

@@ -1,0 +1,110 @@
+"use client";
+
+import { use, useMemo } from "react";
+
+import { type RegistryMetadata, useModuleRegistration } from "@/core/kernel";
+import { createStore, shallowEqual } from "@/foundation/utils";
+import { useStore } from "@/react/hooks";
+
+import { buildBannerRegistration } from "./card/banner";
+import {
+  DockContext,
+  EMPTY_DOCK_STATE,
+  useDockHeight,
+  useDockSelector,
+} from "./context";
+import type { DockBannerInput, DockPageConfig, DockState } from "./types";
+
+const EMPTY_DOCK_STATE_STORE = createStore<DockState>(EMPTY_DOCK_STATE);
+
+function selectDockConfigState(state: DockState) {
+  return {
+    activeItem: state.activeItem,
+    dockHeight: state.dockHeight,
+    expanded: state.expanded,
+    pathname: state.pathname,
+  };
+}
+
+export function useDockConfig(
+  configOrTitle?: string | Record<string, unknown> | null,
+  options?: Record<string, unknown>,
+) {
+  const normalizedConfig =
+    typeof configOrTitle === "string"
+      ? { title: configOrTitle }
+      : configOrTitle || null;
+
+  useDockRegistration(normalizedConfig, options);
+
+  const dockContext = use(DockContext);
+  const actions = dockContext?.actions;
+  const state = useStore(
+    dockContext?.store ?? EMPTY_DOCK_STATE_STORE,
+    selectDockConfigState,
+    shallowEqual,
+  );
+
+  return useMemo(
+    () => ({
+      activeItem: state.activeItem,
+      clearHud: actions?.clearHud ?? (() => {}),
+      closeAllSurfaces: actions?.closeAllSurfaces ?? (() => {}),
+      closeSurface: actions?.closeSurface ?? (() => {}),
+      expanded: state.expanded,
+      dockHeight: state.dockHeight,
+      navigate: actions?.navigate ?? (() => Promise.resolve(false)),
+      openSurface: actions?.openSurface ?? (() => undefined),
+      pathname: state.pathname,
+      setExpanded: actions?.setExpanded ?? (() => {}),
+      setHud: actions?.setHud ?? (() => {}),
+      setSearchQuery: actions?.setSearchQuery ?? (() => {}),
+    }),
+    [actions, state],
+  );
+}
+
+export function useDockRegistration(
+  config: DockPageConfig | null | undefined,
+  options?: RegistryMetadata & { enabled?: boolean; [key: string]: unknown },
+): void {
+  useModuleRegistration("dock", config, options);
+}
+
+export function useDockDimensions() {
+  const { dockHeight } = useDockHeight();
+  const activeItem = useDockSelector((state) => state.activeItem);
+  return {
+    height: dockHeight,
+    width: activeItem?.width ?? null,
+    isSurface: Boolean(activeItem?.isSurface),
+  };
+}
+
+export function useDockBanner(
+  banner: DockBannerInput | null | undefined,
+  options?: {
+    path?: string;
+    position?: string;
+    size?: string;
+    opacity?: number;
+    repeat?: string;
+    [key: string]: unknown;
+  },
+): void {
+  const position = options?.position;
+  const size = options?.size;
+  const opacity = options?.opacity;
+  const repeat = options?.repeat;
+  const targetPath = options?.path;
+
+  const config = buildBannerRegistration(banner, {
+    opacity,
+    path: targetPath,
+    position,
+    repeat,
+    size,
+  });
+
+  useDockRegistration(config, options);
+}
